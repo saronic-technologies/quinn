@@ -147,6 +147,10 @@ pub struct Connection {
     ///
     /// Stored separately from `path.generation` to account for aborted migrations
     path_counter: u64,
+    // Transport recovery may retain RTT history across a path change.
+    measurement_epoch: u64,
+    measurement_start: [u64; 3],
+    measured_rtt: Option<(Instant, RttEstimator)>,
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     prev_path: Option<(ConnectionId, PathData)>,
@@ -291,6 +295,9 @@ impl Connection {
             ),
             path: PathData::new(remote, allow_mtud, None, 0, now, &config),
             path_counter: 0,
+            measurement_epoch: 0,
+            measurement_start: [0; 3],
+            measured_rtt: None,
             allow_mtud,
             local_ip,
             prev_path: None,
@@ -1227,6 +1234,7 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.reset_measurement();
                     }
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
@@ -1407,6 +1415,22 @@ impl Connection {
         self.path.rtt.get()
     }
 
+    /// The active path generation and the time and smoothed RTT of its latest sample.
+    ///
+    /// The sample is absent until an acknowledgment measures this path.
+    pub fn measured_rtt(&self) -> (u64, Option<(Instant, Duration)>) {
+        (
+            self.measurement_epoch,
+            self.measured_rtt.as_ref().map(|(at, rtt)| (*at, rtt.get())),
+        )
+    }
+
+    fn reset_measurement(&mut self) {
+        self.measurement_epoch = self.measurement_epoch.wrapping_add(1);
+        self.measurement_start = self.spaces.each_ref().map(|space| space.next_packet_number);
+        self.measured_rtt = None;
+    }
+
     /// Minimum RTT seen on this path, ignoring ack delay
     pub fn min_rtt(&self) -> Duration {
         self.path.rtt.min()
@@ -1429,6 +1453,7 @@ impl Connection {
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
         self.path.reset(now, &self.config);
+        self.reset_measurement();
         self.datagrams().drop_oversized();
     }
 
@@ -1474,6 +1499,7 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        let mut current_path = false;
         let new_largest = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -1483,6 +1509,7 @@ impl Connection {
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
                     space.largest_acked_packet_sent = info.time_sent;
+                    current_path = info.path_generation == self.path.generation();
                 }
                 true
             } else {
@@ -1549,6 +1576,13 @@ impl Connection {
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
+            if current_path && ack.largest >= self.measurement_start[space as usize] {
+                let (at, estimator) = self
+                    .measured_rtt
+                    .get_or_insert_with(|| (now, RttEstimator::new(rtt)));
+                *at = now;
+                estimator.update(ack_delay, rtt);
+            }
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
@@ -3089,6 +3123,7 @@ impl Connection {
         let prev_pto = self.pto(SpaceId::Data);
 
         let mut prev = mem::replace(&mut self.path, new_path);
+        self.reset_measurement();
         self.datagrams().drop_oversized();
         // Don't clobber the original path if the previous one hasn't been validated yet
         if prev.challenge.is_none() {
@@ -3107,6 +3142,7 @@ impl Connection {
 
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
+        self.reset_measurement();
         self.update_rem_cid();
         self.ping();
     }

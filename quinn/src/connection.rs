@@ -545,6 +545,20 @@ impl Connection {
         self.0.state.lock("rtt").inner.rtt()
     }
 
+    /// Request a PING frame independently of the keep-alive timer.
+    pub fn ping(&self) {
+        let mut conn = self.0.state.lock("ping");
+        conn.inner.ping();
+        conn.wake();
+    }
+
+    /// The active path generation and the time and smoothed RTT of its latest sample.
+    ///
+    /// The sample is absent until an acknowledgment measures this path.
+    pub fn measured_rtt(&self) -> (u64, Option<(Instant, Duration)>) {
+        self.0.state.lock("measured_rtt").inner.measured_rtt()
+    }
+
     /// Minimum RTT seen on this path, ignoring ack delay
     pub fn min_rtt(&self) -> Duration {
         self.0.state.lock("min_rtt").inner.min_rtt()
