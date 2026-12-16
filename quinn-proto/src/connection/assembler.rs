@@ -31,10 +31,15 @@ impl Assembler {
 
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
-        let old_data = mem::take(&mut self.data);
+        // Each recycled stream can live for the entire connection. Keep only
+        // the small allocation used for a few in-flight chunks.
+        const MAX_REUSABLE_CHUNKS: usize = 4;
+        let mut data = mem::take(&mut self.data);
         *self = Self::default();
-        self.data = old_data;
-        self.data.clear();
+        if data.capacity() <= MAX_REUSABLE_CHUNKS {
+            data.clear();
+            self.data = data;
+        }
     }
 
     pub(super) fn ensure_ordering(&mut self, ordered: bool) -> Result<(), IllegalOrderedRead> {
@@ -376,6 +381,36 @@ const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
 mod test {
     use super::*;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn reinit_releases_large_heap_after_drain() {
+        let mut assembler = Assembler::new();
+        for offset in (0..128).rev() {
+            assembler
+                .insert(offset, Bytes::from_static(b"x"), 1)
+                .unwrap();
+        }
+        while assembler.read(1, true).is_some() {}
+        assert!(assembler.data.capacity() >= 128);
+
+        assembler.reinit();
+        assert_eq!(assembler.data.capacity(), 0);
+        assembler.insert(0, Bytes::from_static(b"new"), 3).unwrap();
+        assert_eq!(next(&mut assembler, 3).unwrap(), &b"new"[..]);
+    }
+
+    #[test]
+    fn reinit_reuses_small_heap_without_queued_data() {
+        let mut assembler = Assembler::new();
+        assembler.insert(1, Bytes::from_static(b"x"), 1).unwrap();
+        let capacity = assembler.data.capacity();
+
+        assembler.reinit();
+        assert_eq!(assembler.data.capacity(), capacity);
+        assembler.insert(0, Bytes::from_static(b"y"), 1).unwrap();
+        assert_eq!(next(&mut assembler, 1).unwrap(), &b"y"[..]);
+        assert!(next(&mut assembler, 1).is_none());
+    }
 
     #[test]
     fn assemble_ordered() {
