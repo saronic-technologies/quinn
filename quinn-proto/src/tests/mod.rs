@@ -1250,6 +1250,55 @@ fn server_hs_retransmit() {
 }
 
 #[test]
+fn measured_rtt_requires_an_ack_after_path_reset() {
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(10);
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+
+    let reset = pair.time;
+    let client = pair.client_conn_mut(client_ch);
+    let (generation, sample) = client.measured_rtt();
+    assert!(sample.is_some());
+    client.path_changed(reset);
+    assert_eq!(client.measured_rtt(), (generation, None));
+    client.ping();
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(client_ch).measured_rtt().1, None);
+
+    pair.drive();
+    let client = pair.client_conn_mut(client_ch);
+    let (sampled_at, rtt) = client.measured_rtt().1.unwrap();
+    assert!(sampled_at > reset);
+    assert_eq!(rtt, client.rtt());
+}
+
+#[test]
+fn measured_rtt_does_not_follow_a_rebinding() {
+    let mut pair = Pair::default();
+    pair.client.addr.set_ip(Ipv4Addr::LOCALHOST.into());
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let (previous, sample) = pair.server_conn_mut(server_ch).measured_rtt();
+    assert!(sample.is_some());
+
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    let (generation, sample) = pair.server_conn_mut(server_ch).measured_rtt();
+    assert_ne!(generation, previous);
+    assert_eq!(sample, None);
+
+    pair.drive();
+    let (current, sample) = pair.server_conn_mut(server_ch).measured_rtt();
+    assert_eq!(current, generation);
+    assert!(sample.is_some());
+}
+
+#[test]
 fn migration() {
     let _guard = subscribe();
     let mut pair = Pair::default();

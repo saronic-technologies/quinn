@@ -1377,6 +1377,13 @@ impl Connection {
         self.path.rtt.get()
     }
 
+    /// The active path generation and the time and smoothed RTT of its latest sample.
+    ///
+    /// The sample is absent until an acknowledgment measures this path.
+    pub fn measured_rtt(&self) -> (u64, Option<(Instant, Duration)>) {
+        (self.path.generation(), self.path.measured_rtt)
+    }
+
     /// Current state of this connection's congestion controller, for debugging purposes
     pub fn congestion_state(&self) -> &dyn Controller {
         self.path.congestion.as_ref()
@@ -1438,6 +1445,7 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        let mut current_path = false;
         let new_largest = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -1447,6 +1455,7 @@ impl Connection {
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
                     space.largest_acked_packet_sent = info.time_sent;
+                    current_path = info.path_generation == self.path.generation();
                 }
                 true
             } else {
@@ -1513,6 +1522,9 @@ impl Connection {
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
+            if current_path {
+                self.path.measured_rtt = Some((now, self.path.rtt.get()));
+            }
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));

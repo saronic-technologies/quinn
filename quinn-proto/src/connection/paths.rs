@@ -16,6 +16,7 @@ use qlog::events::quic::MetricsUpdated;
 pub(super) struct PathData {
     pub(super) remote: SocketAddr,
     pub(super) rtt: RttEstimator,
+    pub(super) measured_rtt: Option<(Instant, Duration)>,
     /// Whether we're enabling ECN on outgoing packets
     pub(super) sending_ecn: bool,
     /// Congestion controller state
@@ -70,6 +71,7 @@ impl PathData {
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
+            measured_rtt: None,
             sending_ecn: true,
             pacing: Pacer::new(
                 config.initial_rtt,
@@ -118,6 +120,7 @@ impl PathData {
         Self {
             remote,
             rtt: prev.rtt,
+            measured_rtt: None,
             pacing: Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now),
             sending_ecn: true,
             congestion,
@@ -141,6 +144,7 @@ impl PathData {
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
         self.rtt = RttEstimator::new(config.initial_rtt);
+        self.measured_rtt = None;
         self.congestion = config
             .congestion_controller_factory
             .clone()
