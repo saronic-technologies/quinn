@@ -74,6 +74,8 @@ pub use proto::{QlogConfig, QlogStream};
 pub use rustls;
 pub use udp;
 
+#[cfg(feature = "process-stats")]
+pub use crate::connection::stats::{ProcessStats, process_stats};
 pub use crate::connection::{
     AcceptBi, AcceptUni, Connecting, Connection, OpenBi, OpenUni, ReadDatagram, SendDatagram,
     SendDatagramError, ZeroRttAccepted,

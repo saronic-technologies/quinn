@@ -32,6 +32,9 @@ use proto::{
     StreamId, congestion::Controller,
 };
 
+#[cfg(feature = "process-stats")]
+pub(crate) mod stats;
+
 /// In-progress connection attempt future
 #[derive(Debug)]
 pub struct Connecting {
@@ -249,6 +252,8 @@ impl ConnectionDriver {
             debug_span!("drive", id = conn.handle.0)
         };
 
+        #[cfg(feature = "process-stats")]
+        stats::register(&conn);
         Self { conn, span }
     }
 }

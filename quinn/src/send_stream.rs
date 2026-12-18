@@ -327,6 +327,8 @@ impl Drop for StoppedRegistration<'_> {
         drop(notify);
         if Arc::strong_count(entry.get()) == 1 {
             entry.remove();
+            #[cfg(feature = "process-stats")]
+            crate::connection::stats::record_cancellation();
         }
     }
 }
@@ -503,6 +505,36 @@ mod tests {
     async fn cancelled_stopped_does_not_retain_notifications() {
         let (_endpoint, connection, _peer) = pair().await;
         cancel_stopped_repeatedly(&connection).await;
+    }
+
+    #[cfg(feature = "process-stats")]
+    #[tokio::test]
+    async fn cancellation_after_driver_retirement_counts() {
+        let (_endpoint, connection, _peer) = pair().await;
+        let send = connection.open_uni().await.unwrap();
+        let mut waiter = Box::pin(send.stopped());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        crate::connection::stats::retire(&send.conn);
+        let before = crate::process_stats().stopped_cancelled_total;
+        drop(waiter);
+        assert!(crate::process_stats().stopped_cancelled_total > before);
+    }
+
+    #[cfg(feature = "process-stats")]
+    #[tokio::test]
+    async fn stats_detect_a_notification_without_a_waiter() {
+        let (_endpoint, connection, _peer) = pair().await;
+        let send = connection.open_uni().await.unwrap();
+        send.conn
+            .shared
+            .stopped
+            .lock()
+            .unwrap()
+            .entry(send.stream)
+            .or_default();
+        // Other tests may also have active connections.
+        assert!(crate::process_stats().stopped_without_waiters >= 1);
     }
 
     #[tokio::test]

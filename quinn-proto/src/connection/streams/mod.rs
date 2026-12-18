@@ -88,6 +88,29 @@ impl<'a> Streams<'a> {
         self.state.send_streams
     }
 
+    /// Number of additional streams the peer currently allows us to open.
+    pub fn available(&self, dir: Dir) -> u64 {
+        if self.conn_state.is_closed() {
+            return 0;
+        }
+        self.state.max[dir as usize].saturating_sub(self.state.next[dir as usize])
+    }
+
+    /// Payload bytes charged to the connection's send window.
+    pub fn buffered_send_bytes(&self) -> u64 {
+        self.state.buffered_data
+    }
+
+    /// Payload bytes charged to the send window by this stream.
+    pub fn stream_send_bytes(&self, id: StreamId) -> u64 {
+        self.state
+            .send
+            .get(&id)
+            .and_then(Option::as_ref)
+            .filter(|stream| !stream.is_reset())
+            .map_or(0, |stream| stream.pending.buffered())
+    }
+
     /// The number of remotely initiated open streams of a certain directionality.
     ///
     /// Includes remotely initiated streams, which have not been accepted via [`accept`](Self::accept).
