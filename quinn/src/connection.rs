@@ -545,6 +545,20 @@ impl Connection {
         self.0.state.lock("rtt").inner.rtt()
     }
 
+    /// Request a PING frame independently of the keep-alive timer.
+    pub fn ping(&self) {
+        let mut conn = self.0.state.lock("ping");
+        conn.inner.ping();
+        conn.wake();
+    }
+
+    /// The active path generation and the time and smoothed RTT of its latest sample.
+    ///
+    /// The sample is absent until an acknowledgment measures this path.
+    pub fn measured_rtt(&self) -> (u64, Option<(Instant, Duration)>) {
+        self.0.state.lock("measured_rtt").inner.measured_rtt()
+    }
+
     /// Minimum RTT seen on this path, ignoring ack delay
     pub fn min_rtt(&self) -> Duration {
         self.0.state.lock("min_rtt").inner.min_rtt()
@@ -919,7 +933,6 @@ impl ConnectionRef {
                 endpoint_events,
                 blocked_writers: FxHashMap::default(),
                 blocked_readers: FxHashMap::default(),
-                stopped: FxHashMap::default(),
                 error: None,
                 io_poller: socket.clone().create_io_poller(),
                 socket,
@@ -949,7 +962,9 @@ impl Drop for ConnectionRef {
             return;
         }
 
-        let conn = &mut *self.state.lock("drop");
+        let Some(mut conn) = self.state.lock_for_drop("drop") else {
+            return;
+        };
 
         if !conn.inner.is_closed() {
             // If the driver is alive, it's just it and us, so we'd better shut it down. If it's
@@ -976,6 +991,8 @@ pub(crate) struct ConnectionInner {
 
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
+    // A wake can synchronously cancel another waiter while State is locked.
+    pub(crate) stopped: std::sync::Mutex<FxHashMap<StreamId, Arc<Notify>>>,
     /// Notified when new streams may be locally initiated due to an increase in stream ID flow
     /// control budget
     stream_budget_available: [Notify; 2],
@@ -1001,7 +1018,6 @@ pub(crate) struct State {
     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
-    pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
     socket: Arc<dyn AsyncUdpSocket>,
@@ -1141,7 +1157,7 @@ impl State {
                         // `ZeroRttRejected` errors.
                         wake_all(&mut self.blocked_writers);
                         wake_all(&mut self.blocked_readers);
-                        wake_all_notify(&mut self.stopped);
+                        wake_all_notify(shared);
                     }
                 }
                 ConnectionLost { reason } => {
@@ -1165,9 +1181,9 @@ impl State {
                     // Might mean any number of streams are ready, so we wake up everyone
                     shared.stream_budget_available[dir as usize].notify_waiters();
                 }
-                Stream(StreamEvent::Finished { id }) => wake_stream_notify(id, &mut self.stopped),
+                Stream(StreamEvent::Finished { id }) => wake_stream_notify(id, shared),
                 Stream(StreamEvent::Stopped { id, .. }) => {
-                    wake_stream_notify(id, &mut self.stopped);
+                    wake_stream_notify(id, shared);
                     wake_stream(id, &mut self.blocked_writers);
                 }
             }
@@ -1241,7 +1257,7 @@ impl State {
         if let Some(x) = self.on_connected.take() {
             let _ = x.send(false);
         }
-        wake_all_notify(&mut self.stopped);
+        wake_all_notify(shared);
         shared.closed.notify_waiters();
     }
 
@@ -1295,16 +1311,18 @@ fn wake_all(wakers: &mut FxHashMap<StreamId, Waker>) {
     wakers.drain().for_each(|(_, waker)| waker.wake())
 }
 
-fn wake_stream_notify(stream_id: StreamId, wakers: &mut FxHashMap<StreamId, Arc<Notify>>) {
-    if let Some(notify) = wakers.remove(&stream_id) {
+pub(crate) fn wake_stream_notify(stream_id: StreamId, shared: &Shared) {
+    let notify = shared.stopped.lock().unwrap().remove(&stream_id);
+    if let Some(notify) = notify {
         notify.notify_waiters()
     }
 }
 
-fn wake_all_notify(wakers: &mut FxHashMap<StreamId, Arc<Notify>>) {
+fn wake_all_notify(shared: &Shared) {
+    let wakers = std::mem::take(&mut *shared.stopped.lock().unwrap());
     wakers
-        .drain()
-        .for_each(|(_, notify)| notify.notify_waiters())
+        .into_values()
+        .for_each(|notify| notify.notify_waiters())
 }
 
 /// Errors that can arise when sending a datagram
